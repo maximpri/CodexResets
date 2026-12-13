@@ -128,7 +128,8 @@ test('extracts only the allowed snapshot fields from a normalized report', () =>
 
 test('records history atomically with private permissions and no report metadata', async () => {
   const { directory, historyFile } = await temporaryHistoryFile();
-  await recordHistory(historyFile, reportAt('2026-07-14T00:00:00Z'));
+  const now = new Date('2026-07-14T00:00:00Z');
+  await recordHistory(historyFile, reportAt(now), { now });
 
   const text = await readFile(historyFile, 'utf8');
   const saved = JSON.parse(text);

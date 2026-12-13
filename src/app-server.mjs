@@ -51,6 +51,9 @@ export async function callCodexAppServer(method, params = {}, dependencies = {})
     try {
       child = spawnImpl('codex', ['app-server'], {
         stdio: ['pipe', 'pipe', 'ignore'],
+        ...(dependencies.codexHome ? {
+          env: { ...process.env, CODEX_HOME: dependencies.codexHome },
+        } : {}),
       });
     } catch {
       finish(new SafeError('Could not start the Codex app server. Confirm the Codex CLI is installed.'));
@@ -118,7 +121,7 @@ export async function callCodexAppServer(method, params = {}, dependencies = {})
         clientInfo: {
           name: 'codexresets',
           title: 'CodexResets',
-          version: '1.0.0',
+          version: '1.1.0',
         },
       },
     });

@@ -1,3 +1,5 @@
+import { usageProfileJson, estimatePace, weightedDurationMs, dateAfterWeightedDuration } from './pace.mjs';
+
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -5,11 +7,8 @@ const FIVE_HOURS = 5 * HOUR;
 const WEEK = 7 * DAY;
 const RESET_TARGET_PERCENT = 95;
 const EXPIRY_BUFFER = 15 * MINUTE;
-const DAYTIME_START_HOUR = 8;
-const DAYTIME_END_HOUR = 22;
-const DAYTIME_USAGE_WEIGHT = 1.25;
-const NIGHT_USAGE_WEIGHT = 0.65;
-const METHODOLOGY_VERSION = 3;
+const METHODOLOGY_VERSION = 4;
+const MIN_USEFUL_GAP = 15 * MINUTE;
 
 const ANSI = {
   reset: '\u001b[0m',
@@ -24,6 +23,7 @@ const ANSI = {
 const stripAnsi = (value) => String(value).replace(/\u001b\[[0-9;]*m/g, '');
 const visibleLength = (value) => [...stripAnsi(value)].length;
 const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
+const rounded = (value) => Number.isFinite(value) ? Number(value.toFixed(2)) : null;
 
 function finiteNumber(value) {
   const number = typeof value === 'string' && value.trim() ? Number(value) : value;
@@ -66,56 +66,6 @@ function dateParts(date, timeZone) {
   return Object.fromEntries(formatter.formatToParts(date).map(({ type, value }) => [type, value]));
 }
 
-function usageWeightAt(date, timeZone) {
-  const hour = Number(dateParts(date, timeZone).hour);
-  return hour >= DAYTIME_START_HOUR && hour < DAYTIME_END_HOUR
-    ? DAYTIME_USAGE_WEIGHT
-    : NIGHT_USAGE_WEIGHT;
-}
-
-function millisecondsToNextLocalHour(date, timeZone) {
-  const part = dateParts(date, timeZone);
-  return (60 - Number(part.minute)) * MINUTE
-    - Number(part.second) * 1000
-    - date.getUTCMilliseconds();
-}
-
-function weightedDurationMs(start, end, timeZone) {
-  if (!start || !end || end <= start) return 0;
-  let cursor = start.getTime();
-  let weighted = 0;
-  while (cursor < end.getTime()) {
-    const date = new Date(cursor);
-    const segmentMs = Math.min(
-      end.getTime() - cursor,
-      millisecondsToNextLocalHour(date, timeZone),
-    );
-    weighted += segmentMs * usageWeightAt(date, timeZone);
-    cursor += segmentMs;
-  }
-  return weighted;
-}
-
-function dateAfterWeightedDuration(start, weightedMs, end, timeZone) {
-  if (!Number.isFinite(weightedMs) || weightedMs <= 0) return new Date(start);
-  let cursor = start.getTime();
-  let remaining = weightedMs;
-  const endMs = end?.getTime() ?? Number.POSITIVE_INFINITY;
-  while (cursor < endMs) {
-    const date = new Date(cursor);
-    const weight = usageWeightAt(date, timeZone);
-    const segmentMs = Math.min(
-      endMs - cursor,
-      millisecondsToNextLocalHour(date, timeZone),
-    );
-    const weightedSegment = segmentMs * weight;
-    if (remaining <= weightedSegment) return new Date(cursor + remaining / weight);
-    remaining -= weightedSegment;
-    cursor += segmentMs;
-  }
-  return null;
-}
-
 function formatDate(date, timeZone, { seconds = true, weekday = true } = {}) {
   const part = dateParts(date, timeZone);
   const prefix = weekday ? `${part.weekday} ` : '';
@@ -128,6 +78,7 @@ function formatDate(date, timeZone, { seconds = true, weekday = true } = {}) {
 export function formatDuration(milliseconds) {
   if (!Number.isFinite(milliseconds)) return 'unknown';
   if (milliseconds <= 0) return 'expired';
+  if (milliseconds < MINUTE) return '<1m';
 
   const totalMinutes = Math.floor(milliseconds / 60_000);
   const days = Math.floor(totalMinutes / 1440);
@@ -155,45 +106,6 @@ function windowDurationMs(window) {
   const minutes = finiteNumber(window?.window_minutes);
   if (minutes !== null && minutes > 0) return minutes * MINUTE;
   return null;
-}
-
-function historicalPaceFor(usageWindow, checkedAt, timeZone, snapshots) {
-  const historyKey = usageWindow.name === 'five_hour' ? 'five_hour' : 'weekly';
-  const currentResetMs = usageWindow.resetsAt.getTime();
-  const points = (Array.isArray(snapshots) ? snapshots : [])
-    .map((snapshot) => {
-      const observedAt = timestampDate(snapshot?.checked_at);
-      const window = snapshot?.[historyKey];
-      const usedPercent = finiteNumber(window?.used_percent);
-      const resetsAt = timestampDate(window?.resets_at);
-      if (!observedAt || !resetsAt || usedPercent === null) return null;
-      if (observedAt >= checkedAt || observedAt < usageWindow.startedAt) return null;
-      if (Math.abs(resetsAt.getTime() - currentResetMs) > MINUTE) return null;
-      return { observedAt, usedPercent: clamp(usedPercent, 0, 100) };
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.observedAt - b.observedAt);
-  points.push({ observedAt: checkedAt, usedPercent: usageWindow.usedPercent });
-
-  let segmentStart = 0;
-  for (let index = 1; index < points.length; index += 1) {
-    if (points[index].usedPercent < points[index - 1].usedPercent) segmentStart = index;
-  }
-  const segment = points.slice(segmentStart);
-  if (segment.length < 2) return null;
-  const first = segment[0];
-  const last = segment.at(-1);
-  const observedMs = last.observedAt - first.observedAt;
-  if (observedMs < 15 * MINUTE || observedMs > usageWindow.windowMs) return null;
-  const usedDelta = last.usedPercent - first.usedPercent;
-  if (usedDelta === 0 && observedMs < usageWindow.windowMs / 2) return null;
-  const weightedMs = weightedDurationMs(first.observedAt, last.observedAt, timeZone);
-  if (weightedMs <= 0) return null;
-  return {
-    averagePercentPerDay: usedDelta / (weightedMs / DAY),
-    sampleCount: segment.length,
-    observedMs,
-  };
 }
 
 function normalizeUsageWindow(data, checkedAt, timeZone, definition, snapshots) {
@@ -228,41 +140,14 @@ function normalizeUsageWindow(data, checkedAt, timeZone, definition, snapshots) 
     && resetAfterSeconds !== null && resetAfterSeconds > 0) {
     resetsAt = new Date(checkedAt.getTime() + resetAfterSeconds * 1000);
   }
-  if (!resetsAt || resetsAt.getTime() <= checkedAt.getTime()) return null;
+  if (!resetsAt || !(resetsAt > checkedAt)) return null;
 
   const startedAt = new Date(resetsAt.getTime() - candidate.durationMs);
   const elapsedMs = checkedAt.getTime() - startedAt.getTime();
-  const validElapsed = elapsedMs >= 15 * MINUTE
-    && elapsedMs <= candidate.durationMs
-    && resetsAt.getTime() > checkedAt.getTime();
-  const weightedElapsedMs = validElapsed
-    ? weightedDurationMs(startedAt, checkedAt, timeZone)
-    : null;
-  let averagePercentPerDay = validElapsed && usedPercent > 0
-    ? usedPercent / (weightedElapsedMs / DAY)
-    : null;
-  let paceSource = averagePercentPerDay === null ? 'insufficient_data' : 'window_average';
-  let historySampleCount = 0;
-  let historyObservedMs = 0;
-  const usageWindowIdentity = {
-    name: definition.name,
-    startedAt,
-    resetsAt,
-    windowMs: candidate.durationMs,
-    usedPercent,
-  };
-  const historicalPace = historicalPaceFor(
-    usageWindowIdentity,
-    checkedAt,
-    timeZone,
-    snapshots,
-  );
-  if (historicalPace) {
-    averagePercentPerDay = historicalPace.averagePercentPerDay;
-    paceSource = 'recorded_history';
-    historySampleCount = historicalPace.sampleCount;
-    historyObservedMs = historicalPace.observedMs;
-  }
+  const {
+    schedule, averagePercentPerDay, paceSource, historySampleCount, historyObservedMs, profile,
+  } = estimatePace(snapshots, definition.name, checkedAt, resetsAt, usedPercent,
+    candidate.durationMs, timeZone);
   const estimatedExhaustionAt = usedPercent >= 100
     ? new Date(checkedAt)
     : averagePercentPerDay === null || averagePercentPerDay <= 0
@@ -271,12 +156,11 @@ function normalizeUsageWindow(data, checkedAt, timeZone, definition, snapshots) 
         checkedAt,
         remainingPercent / averagePercentPerDay * DAY,
         resetsAt,
-        timeZone,
+        schedule,
       );
-  const weightedRemainingMs = weightedDurationMs(checkedAt, resetsAt, timeZone);
   const projectedUsedAtReset = averagePercentPerDay === null
     ? usedPercent
-    : clamp(usedPercent + averagePercentPerDay * weightedRemainingMs / DAY, 0, 100);
+    : clamp(usedPercent + averagePercentPerDay * weightedDurationMs(checkedAt, resetsAt, schedule) / DAY, 0, 100);
   const confidence = paceSource === 'recorded_history'
     ? historySampleCount >= 4 && historyObservedMs >= candidate.durationMs / 4
       ? 'HIGH'
@@ -305,18 +189,14 @@ function normalizeUsageWindow(data, checkedAt, timeZone, definition, snapshots) 
     paceSource,
     historySampleCount,
     historyObservedMs,
-    usageProfile: {
-      dayStartHour: DAYTIME_START_HOUR,
-      dayEndHour: DAYTIME_END_HOUR,
-      dayWeight: DAYTIME_USAGE_WEIGHT,
-      nightWeight: NIGHT_USAGE_WEIGHT,
-    },
+    schedule,
+    usageProfile: profile,
     estimatedExhaustionAt,
     projectedUsedAtReset,
     exhaustsBeforeReset: estimatedExhaustionAt !== null
       && estimatedExhaustionAt.getTime() < resetsAt.getTime(),
     confidence,
-    limitReached: Boolean(rateLimit.limit_reached) || usedPercent >= 100,
+    limitReached: usedPercent >= 100,
   };
 }
 
@@ -339,10 +219,10 @@ function normalizeUsageWindows(data, checkedAt, timeZone, snapshots) {
   };
 }
 
-function projectedUsageAt(usageWindow, checkedAt, target, timeZone) {
+function projectedUsageAt(usageWindow, checkedAt, target) {
   if (!target) return null;
   if (usageWindow.averagePercentPerDay === null) return usageWindow.usedPercent;
-  const weightedMs = weightedDurationMs(checkedAt, target, timeZone);
+  const weightedMs = weightedDurationMs(checkedAt, target, usageWindow.schedule);
   return clamp(
     usageWindow.usedPercent + usageWindow.averagePercentPerDay * weightedMs / DAY,
     0,
@@ -350,7 +230,7 @@ function projectedUsageAt(usageWindow, checkedAt, target, timeZone) {
   );
 }
 
-function targetAtFor(usageWindow, checkedAt, timeZone) {
+function targetAtFor(usageWindow, checkedAt) {
   if (!usageWindow || usageWindow.averagePercentPerDay === null
     || usageWindow.averagePercentPerDay <= 0) return null;
   const targetAt = dateAfterWeightedDuration(
@@ -358,14 +238,14 @@ function targetAtFor(usageWindow, checkedAt, timeZone) {
     (RESET_TARGET_PERCENT - usageWindow.usedPercent)
       / usageWindow.averagePercentPerDay * DAY,
     usageWindow.resetsAt,
-    timeZone,
+    usageWindow.schedule,
   );
   return targetAt && targetAt < usageWindow.resetsAt ? targetAt : null;
 }
 
-function resetValuesAt(fiveHourUsage, weeklyUsage, checkedAt, target, timeZone) {
-  const valueAt = (usageWindow) => usageWindow && target <= usageWindow.resetsAt
-    ? projectedUsageAt(usageWindow, checkedAt, target, timeZone)
+function resetValuesAt(fiveHourUsage, weeklyUsage, checkedAt, target) {
+  const valueAt = (usageWindow) => usageWindow && target < usageWindow.resetsAt
+    ? projectedUsageAt(usageWindow, checkedAt, target)
     : null;
   return {
     fiveHourPercent: valueAt(fiveHourUsage),
@@ -388,6 +268,25 @@ function planningBoundaryFor(usageWindow, subscription) {
     return { at: subscription.expiresAt, type: 'subscription_expiry' };
   }
   return { at: usageWindow.resetsAt, type: 'natural_reset' };
+}
+
+// Express both pace and budget in wall-clock units over the same horizon.
+// Do not cap projected demand at 100% when computing the required slowdown.
+function planFor(usage, checkedAt, subscription) {
+  const { at } = planningBoundaryFor(usage, subscription);
+  const duration = at - checkedAt;
+  const weekly = usage.name === 'weekly';
+  const unit = weekly ? 'day' : 'hour';
+  const units = duration / (weekly ? DAY : HOUR);
+  const budget = units > 0 ? usage.remainingPercent / units : null;
+  const pace = units > 0 && usage.averagePercentPerDay !== null
+    ? usage.averagePercentPerDay * weightedDurationMs(checkedAt, at, usage.schedule) / DAY / units : null;
+  const gapMs = usage.estimatedExhaustionAt
+    ? Math.max(0, at - usage.estimatedExhaustionAt) : 0;
+  const runwayMs = gapMs > 0 ? usage.estimatedExhaustionAt - checkedAt : null;
+  const reductionPercent = usage.limitReached || pace === null ? null
+    : pace > budget ? Math.ceil(100 * (1 - budget / pace) - 1e-9) : 0;
+  return { unit, units, budget, pace, reductionPercent, gapMs, runwayMs };
 }
 
 function exhaustsBeforePlanningBoundary(usageWindow, subscription) {
@@ -437,7 +336,7 @@ function buildRecommendation(
   credits,
   subscription,
   checkedAt,
-  timeZone,
+  unidentifiedLimit,
 ) {
   const usableCredits = credits.filter((credit) => !credit.expiresAt || credit.remainingMs > 0);
   const nextSavedReset = usableCredits.find((credit) => credit.expiresAt) ?? usableCredits[0] ?? null;
@@ -478,13 +377,15 @@ function buildRecommendation(
     };
   }
 
-  if (!usageWindows.length) {
+  if (!usageWindows.length || unidentifiedLimit) {
     return {
       nextSavedReset,
       recommendation: {
         ...base,
-        action: usableCredits.length ? 'CHECK_USAGE' : 'NO_SAVED_RESET',
-        reason: 'Five-hour and weekly usage data are unavailable, so reset timing cannot be estimated.',
+        action: 'CHECK_USAGE',
+        reason: unidentifiedLimit
+          ? 'Codex reports a limit but the affected window is unclear. Check /usage before deciding.'
+          : 'Five-hour and weekly usage data are unavailable, so reset timing cannot be estimated.',
       },
     };
   }
@@ -503,7 +404,9 @@ function buildRecommendation(
         ...base,
         action: 'NO_SAVED_RESET',
         constrainingWindow: exhaustion?.name ?? (subscriptionEndsFirst ? planningUsage.name : null),
-        reason: exhaustion
+        reason: exhaustion?.limitReached
+          ? `${exhaustion.label} limit reached. No banked reset is available.`
+          : exhaustion
           ? `${exhaustion.label} usage is projected to run out before its reset, but no banked reset is available.`
           : subscriptionEndsFirst
             ? 'Subscription access ends before the active usage window reaches its next natural reset, and no banked reset is available.'
@@ -512,18 +415,16 @@ function buildRecommendation(
     };
   }
 
-  const atLimit = usageWindows
-    .filter((usageWindow) => (
-      usageWindow.limitReached || usageWindow.usedPercent >= RESET_TARGET_PERCENT
-    ))
-    .sort((a, b) => b.usedPercent - a.usedPercent)[0];
+  const useful = usageWindows.filter((window) => window.plan.gapMs >= MIN_USEFUL_GAP);
+  const atLimit = useful
+    .filter((window) => window.usedPercent >= RESET_TARGET_PERCENT)
+    .sort((a, b) => b.plan.gapMs - a.plan.gapMs)[0];
   if (atLimit) {
     const estimatedResetValues = resetValuesAt(
       fiveHourUsage,
       weeklyUsage,
       checkedAt,
       checkedAt,
-      timeZone,
     );
     return {
       nextSavedReset,
@@ -536,15 +437,15 @@ function buildRecommendation(
         projectedUsagePercent: atLimit.usedPercent,
         estimatedResetValuePercent: atLimit.usedPercent,
         estimatedResetValues,
-        reason: `${atLimit.label} usage is already at or above ${RESET_TARGET_PERCENT}%.`,
+        reason: `${atLimit.label} usage is at least ${RESET_TARGET_PERCENT}%. Estimated downtime without a reset is ${formatDuration(atLimit.plan.gapMs)}.`,
       },
     };
   }
 
-  const targetCandidate = usageWindows
+  const targetCandidate = useful
     .map((usageWindow) => ({
       usageWindow,
-      targetAt: targetAtFor(usageWindow, checkedAt, timeZone),
+      targetAt: targetAtFor(usageWindow, checkedAt),
     }))
     .filter(({ targetAt }) => targetAt)
     .sort((a, b) => a.targetAt - b.targetAt)[0] ?? null;
@@ -565,7 +466,6 @@ function buildRecommendation(
       weeklyUsage,
       checkedAt,
       targetCandidate.targetAt,
-      timeZone,
     );
     return {
       nextSavedReset,
@@ -589,12 +489,12 @@ function buildRecommendation(
       weeklyUsage,
       checkedAt,
       latestUseAt,
-      timeZone,
     );
-    const { window: valueWindow, value: estimatedResetValuePercent } = highestResetValue(
-      estimatedResetValues,
-    );
-    if (estimatedResetValuePercent <= 0) {
+    const constraint = targetCandidate?.usageWindow;
+    const { window: valueWindow, value: estimatedResetValuePercent } = constraint
+      ? { window: constraint.name, value: projectedUsageAt(constraint, checkedAt, latestUseAt) }
+      : highestResetValue(estimatedResetValues);
+    if (estimatedResetValuePercent <= 0 || (latestUseAt <= checkedAt && !useful.length)) {
       return {
         nextSavedReset,
         recommendation: {
@@ -605,9 +505,7 @@ function buildRecommendation(
           projectedUsagePercent: estimatedResetValuePercent,
           estimatedResetValuePercent,
           estimatedResetValues,
-          reason: decisionDeadline.type === 'subscription_expiry'
-            ? 'The banked reset has no projected recovery value before the subscription expires.'
-            : 'The next banked reset has no projected recovery value before it expires.',
+          reason: 'No meaningful interruption is projected before the planning boundary.',
         },
       };
     }
@@ -623,23 +521,25 @@ function buildRecommendation(
         estimatedResetValuePercent,
         estimatedResetValues,
         reason: decisionDeadline.type === 'subscription_expiry'
-          ? 'Use the banked reset before the subscription expires to recover its projected value while it is still usable.'
-          : 'Use the next banked reset near expiry to recover its projected value before it is lost.',
+          ? 'Recheck before the subscription expires. Redeem only to avoid meaningful downtime.'
+          : 'Recheck near the banked reset expiry. Redeem only to avoid meaningful downtime.',
       },
     };
   }
 
+  const near = usageWindows.find((usage) => usage.usedPercent >= RESET_TARGET_PERCENT);
+  const waiting = near ?? planningUsage;
   return {
     nextSavedReset,
     recommendation: {
       ...base,
-      action: weeklyUsage ? 'WAIT_FOR_WEEKLY_RESET' : 'WAIT_FOR_FIVE_HOUR_RESET',
-      constrainingWindow: planningUsage.name,
-      projectionAt: planningUsage.resetsAt,
-      projectedUsagePercent: planningUsage.projectedUsedAtReset,
-      reason: planningUsage.averagePercentPerDay === null
+      action: waiting.name === 'weekly' ? 'WAIT_FOR_WEEKLY_RESET' : 'WAIT_FOR_FIVE_HOUR_RESET',
+      constrainingWindow: waiting.name,
+      projectionAt: waiting.resetsAt,
+      projectedUsagePercent: waiting.projectedUsedAtReset,
+      reason: waiting.averagePercentPerDay === null
         ? 'There is not enough usage yet for a reliable pace estimate, and the banked reset outlives this window.'
-        : 'The active usage windows are expected to reset before reaching the near-limit target.',
+        : 'No interruption of 15 minutes or more is projected. Keep the banked reset.',
     },
   };
 }
@@ -677,17 +577,24 @@ export function normalizeReport(data, { now = new Date(), timeZone, history = []
     history,
   );
   const subscription = normalizeSubscription(data, checkedAt);
+  const source = data?.usage ?? data;
+  const unidentifiedLimit = Boolean((source?.rate_limit ?? source?.rateLimit)?.limit_reached)
+    && !fiveHourUsage?.limitReached && !weeklyUsage?.limitReached;
+  for (const window of [fiveHourUsage, weeklyUsage].filter(Boolean)) {
+    window.plan = planFor(window, checkedAt, subscription);
+  }
   const { nextSavedReset, recommendation } = buildRecommendation(
     fiveHourUsage,
     weeklyUsage,
     credits,
     subscription,
     checkedAt,
-    timeZone,
+    unidentifiedLimit,
   );
   return {
     checkedAt,
     timeZone,
+    unidentifiedLimit,
     fiveHourUsage,
     weeklyUsage,
     subscription,
@@ -703,7 +610,7 @@ function truncate(value, maximum) {
   return `${[...text].slice(0, Math.max(0, maximum - 1)).join('')}…`;
 }
 
-function availableCredits(report) {
+export function availableCredits(report) {
   return report.credits.filter((credit) => !credit.expiresAt || credit.remainingMs > 0);
 }
 
@@ -729,6 +636,15 @@ function usageWindowJson(usage, paceUnit, subscription) {
   return {
     used_percent: usage.usedPercent,
     remaining_percent: usage.remainingPercent,
+    limit_reached: usage.limitReached,
+    plan: {
+      unit: usage.plan.unit,
+      sustainable_points_per_unit: rounded(usage.plan.budget),
+      forecast_points_per_unit: rounded(usage.plan.pace),
+      reduce_pace_percent: usage.plan.reductionPercent,
+      estimated_runway_seconds: usage.plan.runwayMs === null ? null : Math.floor(usage.plan.runwayMs / 1000),
+      estimated_downtime_seconds: Math.floor(usage.plan.gapMs / 1000),
+    },
     window_minutes: usage.windowMs / MINUTE,
     started_at: usage.startedAt.toISOString(),
     resets_at: usage.resetsAt.toISOString(),
@@ -752,9 +668,10 @@ function usageWindowJson(usage, paceUnit, subscription) {
     pace_source: usage.paceSource,
     history_sample_count: usage.historySampleCount,
     usage_profile: {
-      daytime_local_hours: `${String(usage.usageProfile.dayStartHour).padStart(2, '0')}:00-${String(usage.usageProfile.dayEndHour).padStart(2, '0')}:00`,
-      daytime_weight: usage.usageProfile.dayWeight,
-      night_weight: usage.usageProfile.nightWeight,
+      daytime_local_hours: '08:00-22:00',
+      daytime_weight: 1.25,
+      night_weight: 0.65,
+      ...usageProfileJson(usage.usageProfile),
     },
   };
 }
@@ -765,6 +682,7 @@ export function renderJson(report, { showIds = false } = {}) {
     methodology_version: METHODOLOGY_VERSION,
     checked_at: report.checkedAt.toISOString(),
     time_zone: report.timeZone,
+    unidentified_limit: report.unidentifiedLimit,
     subscription: report.subscription ? {
       plan_type: report.subscription.planType,
       will_renew: report.subscription.willRenew,
@@ -835,6 +753,7 @@ function formatFriendlyDate(date, timeZone) {
 
 function compactUsageState(usage, subscription) {
   if (!usage) return null;
+  if (usage.limitReached) return { label: 'LIMIT REACHED', style: 'red' };
   if (exhaustsBeforePlanningBoundary(usage, subscription)) {
     return { label: 'AT RISK', style: 'red' };
   }
@@ -863,7 +782,7 @@ function compactResetValue(recommendation) {
   return labels.join(' and ');
 }
 
-function compactDecision(report) {
+export function compactDecision(report) {
   const recommendation = report.recommendation;
   const usage = recommendationUsage(report);
   const confidence = usage?.confidence ?? 'LOW';
@@ -872,6 +791,20 @@ function compactDecision(report) {
   const when = recommendedAt
     ? formatFriendlyDate(recommendedAt, report.timeZone)
     : null;
+  const reached = [report.fiveHourUsage, report.weeklyUsage].filter((window) => window?.limitReached);
+  if (reached.length && recommendation.action !== 'SUBSCRIPTION_EXPIRED'
+    && (!recommendedAt || future)) {
+    const last = reached.sort((a, b) => b.resetsAt - a.resetsAt)[0];
+    const boundary = planningBoundaryFor(last, report.subscription);
+    const wait = boundary.type === 'subscription_expiry'
+      ? 'Subscription access ends before the natural reset.'
+      : `Wait ${formatDuration(last.remainingMs)} until ${formatFriendlyDate(last.resetsAt, report.timeZone)}.`;
+    return {
+      title: reached.length === 2 ? 'BOTH LIMITS REACHED' : `${last.label.toUpperCase()} LIMIT REACHED`,
+      style: 'red',
+      next: wait + (report.nextSavedReset ? ' Save the banked reset.' : ' No banked reset is available.'),
+    };
+  }
 
   if (['USE_NEAR_LIMIT', 'USE_BEFORE_EXPIRY'].includes(recommendation.action) && future) {
     if (confidence === 'LOW') {
@@ -908,7 +841,9 @@ function compactDecision(report) {
     return {
       title: 'NO ACTION NOW',
       style: 'green',
-      next: `Let the ${window} limit reset naturally before using a banked reset.`,
+      next: usage?.usedPercent >= RESET_TARGET_PERCENT
+        ? `Keep the banked reset. The ${window} limit resets in ${formatDuration(usage.remainingMs)}.`
+        : `Let the ${window} limit reset naturally before using a banked reset.`,
     };
   }
 
@@ -945,8 +880,44 @@ function compactDecision(report) {
   return {
     title: 'CHECK USAGE',
     style: 'cyan',
-    next: 'Usage data is incomplete; check again before deciding.',
+    next: recommendation.reason,
   };
+}
+
+const percentLeft = (usage) => usage.remainingPercent > 0 && usage.remainingPercent < 0.1
+  ? '<0.1%' : `${Number(usage.remainingPercent.toFixed(1))}%`;
+
+export function budgetText(usage, label = usage.label + ' budget') {
+  const { budget, pace, unit, units } = usage.plan;
+  if (budget === null || usage.limitReached) return null;
+  const amount = (n) => n > 0 && n < 0.1 ? '<0.1' : Number(n.toFixed(1));
+  if (units < 1) {
+    const demand = pace === null ? 'learning pace' : `forecast ${amount(pace * units)} points`;
+    return `${label} for the time left is ${amount(usage.remainingPercent)} points, ${demand}`;
+  }
+  const forecast = pace === null ? 'learning pace' : `forecast ${amount(pace)} points/${unit}`;
+  return `${label} ${amount(budget)} points/${unit}, ${forecast}`;
+}
+
+export function renderStatus(report, { ascii = false, profile } = {}) {
+  const fields = profile ? [profile] : [];
+  const windows = [report.fiveHourUsage, report.weeklyUsage].filter(Boolean);
+  for (const usage of windows) {
+    const label = usage.name === 'weekly' ? 'Weekly' : '5h';
+    const risk = usage.plan.gapMs > 0 ? ' !' : '';
+    fields.push(`${label} ${usage.limitReached ? 'LIMIT REACHED' : percentLeft(usage) + risk}`);
+  }
+  if (!windows.length) fields.push('Usage unavailable');
+  if (report.unidentifiedLimit) fields.push('Check /usage');
+  const count = availableCredits(report).length;
+  fields.push(`${count} reset${count === 1 ? '' : 's'}`);
+  const reached = windows.filter((usage) => usage.limitReached);
+  const next = reached.length
+    ? reached.sort((a, b) => b.remainingMs - a.remainingMs)[0]
+    : windows.sort((a, b) => a.remainingMs - b.remainingMs)[0];
+  if (next) fields.push(`${next.label} resets in ${formatDuration(next.remainingMs)}`);
+  if (report.subscription?.remainingMs <= 0) fields.push('Subscription expired');
+  return fields.join(ascii ? ' | ' : ' · ') + '\n';
 }
 
 function renderCompactTable(report, options = {}) {
@@ -1002,12 +973,12 @@ function renderCompactTable(report, options = {}) {
 
   if (framed) output.push(border(glyph.tl, glyph.tr));
   const checked = `checked ${formatFriendlyDate(report.checkedAt, report.timeZone)}`;
-  const brand = 'CODEXRESETS';
+  const brand = options.profile ? `CODEXRESETS / ${options.profile}` : 'CODEXRESETS';
   if (visibleLength(brand) + visibleLength(checked) + 1 <= contentWidth) {
     const gap = ' '.repeat(contentWidth - visibleLength(brand) - visibleLength(checked));
     pushLine(`${paint(brand, 'bold')}${gap}${paint(checked, 'dim')}`);
   } else {
-    pushLine(paint(brand, 'bold'));
+    pushWrapped(brand, '', '', 'bold');
     pushWrapped(checked, '', '', 'dim');
   }
   if (framed) output.push(separator());
@@ -1022,7 +993,7 @@ function renderCompactTable(report, options = {}) {
     if (!usage) return;
     const state = compactUsageState(usage, report.subscription);
     pushWrapped(
-      `${numberLabel(usage.remainingPercent)}% left ${glyph.bullet} ${numberLabel(usage.usedPercent)}% used`,
+      `${percentLeft(usage)} left ${glyph.bullet} ${numberLabel(usage.usedPercent)}% used`,
       labelPrefix(usage.label),
       continuationPrefix,
       'bold',
@@ -1036,6 +1007,10 @@ function renderCompactTable(report, options = {}) {
   };
   appendUsage(report.weeklyUsage);
   appendUsage(report.fiveHourUsage);
+  const planning = report.weeklyUsage ?? report.fiveHourUsage;
+  if (planning && budgetText(planning)) {
+    pushWrapped(budgetText(planning), labelPrefix('Pace'), continuationPrefix);
+  }
   if (!report.weeklyUsage && !report.fiveHourUsage) {
     pushWrapped('Usage data is unavailable in this response.', labelPrefix('Usage'), continuationPrefix, 'dim');
   }
@@ -1059,14 +1034,18 @@ function renderCompactTable(report, options = {}) {
     );
   }
 
-  const forecastUsage = recommendationUsage(report);
-  if (exhaustsBeforePlanningBoundary(forecastUsage, report.subscription)) {
+  const forecastUsage = [report.fiveHourUsage, report.weeklyUsage]
+    .filter((window) => window?.plan.runwayMs > 0)
+    .sort((a, b) => a.plan.runwayMs - b.plan.runwayMs)[0];
+  if (forecastUsage) {
     pushWrapped(
       `${forecastUsage.label} capacity may run out ${formatFriendlyDate(forecastUsage.estimatedExhaustionAt, report.timeZone)} ${glyph.bullet} ${forecastUsage.confidence}`,
       labelPrefix('Forecast'),
       continuationPrefix,
       forecastUsage.confidence === 'LOW' ? 'dim' : 'yellow',
     );
+    pushWrapped(`Reduce ${forecastUsage.label.toLowerCase()} pace by about ${forecastUsage.plan.reductionPercent}% to stay within budget.`,
+      continuationPrefix, continuationPrefix);
   }
 
   if (report.nextSavedReset) {
@@ -1088,13 +1067,13 @@ function renderCompactTable(report, options = {}) {
   else pushLine();
   if (!framed && !options.brief) {
     pushWrapped(
-      'Widen the terminal to 68 columns for the full report, or use --format json.',
+      'Widen the terminal to 68 columns and use --details, or use --format json.',
       labelPrefix('Full'),
       continuationPrefix,
       'dim',
     );
   } else {
-    pushWrapped('rerun without --brief', labelPrefix('Full'), continuationPrefix, 'dim');
+    pushWrapped('rerun with --details', labelPrefix('Full'), continuationPrefix, 'dim');
   }
   const lowConfidence = [report.weeklyUsage, report.fiveHourUsage]
     .filter(Boolean)
@@ -1158,47 +1137,55 @@ function renderDetailedTable(report, options = {}) {
   const urgencyStyle = { NOW: 'red', SOON: 'yellow', TODAY: 'cyan', LATER: 'green', UNKNOWN: 'yellow', EXPIRED: 'dim' };
 
   output.push(paint(`${glyph.tl}${glyph.h.repeat(width - 2)}${glyph.tr}`, 'dim'));
-  sides(paint('CODEXRESETS', 'bold'), paint(`Checked ${formatDate(report.checkedAt, report.timeZone, { seconds: false, weekday: false })}`, 'dim'));
+  const heading = ['CODEXRESETS', options.profile, terminalSafe(report.subscription?.planType ?? '')]
+    .filter(Boolean).join(' / ');
+  sides(paint(truncate(heading, 36), 'bold'), paint(`Checked ${formatDate(report.checkedAt, report.timeZone, { seconds: false, weekday: false })}`, 'dim'));
   line();
-
-  const overview = report.weeklyUsage ?? report.fiveHourUsage;
-  const columnWidth = Math.floor((inner - 6) / 3);
-  const columns = (cells) => line(cells.map((cell, index) => (
-    index === cells.length - 1 ? cell : `${cell}${' '.repeat(Math.max(0, columnWidth - visibleLength(cell)))}`
-  )).join('   '));
-  columns([
-    paint(overview ? `${overview.label.toUpperCase()} LEFT` : 'USAGE LEFT', 'dim'),
-    paint('RESETS IN', 'dim'),
-    paint('BANKED RESETS', 'dim'),
-  ]);
-  columns([
-    paint(overview ? `${numberLabel(overview.remainingPercent)}%` : 'Unavailable', 'bold', 'cyan'),
-    paint(overview ? formatDuration(overview.remainingMs) : 'Unknown', 'bold'),
-    paint(`${usable.length} AVAILABLE`, 'bold', usable.length ? 'green' : 'yellow'),
-  ]);
-  const nextExpiry = report.nextSavedReset?.expiresAt
-    ? formatDuration(report.nextSavedReset.remainingMs)
-    : null;
-  columns([
-    paint(overview ? `${numberLabel(overview.usedPercent)}% used` : 'Check again later', 'dim'),
-    paint(overview ? 'Natural limit reset' : 'No usage data', 'dim'),
-    paint(nextExpiry ? `Expiry: ${nextExpiry}` : usable.length ? 'Expiry unknown' : 'None to redeem', 'dim'),
-  ]);
-  line();
-  const usageSummary = (usage) => {
-    if (!usage) return;
+  const windows = [report.weeklyUsage, report.fiveHourUsage].filter(Boolean);
+  if (!windows.length) wrap('Usage data is unavailable in this response.');
+  for (const usage of windows) {
     const state = compactUsageState(usage, report.subscription);
     const size = width < 80 ? 12 : 20;
     const remaining = Math.round(usage.remainingPercent / 100 * size);
     const bar = `${paint(glyph.fill.repeat(remaining), 'cyan')}${paint(glyph.empty.repeat(size - remaining), 'dim')}`;
-    sides(`${paint(usage.label.padEnd(7), 'bold')} ${bar}  ${paint(`${numberLabel(usage.remainingPercent)}% left`, 'bold')}`, paint(state.label, 'bold', state.style));
-    if (exhaustsBeforePlanningBoundary(usage, report.subscription)) {
-      const until = usage.estimatedExhaustionAt <= report.checkedAt ? '0m' : formatDuration(usage.estimatedExhaustionAt - report.checkedAt);
-      wrap(`! May run out in ${until}, before reset (estimate).`, '  ', 'yellow');
+    const left = paint(`${percentLeft(usage)} left`.padEnd(11), 'bold');
+    sides(`${paint(usage.label.padEnd(7), 'bold')} ${bar}  ${left} ${formatDuration(usage.remainingMs)}`, paint(state.label, 'bold', state.style));
+    sides(paint(`  ${numberLabel(usage.usedPercent)}% used`, 'dim'), paint(`Resets ${date(usage.resetsAt)}`, 'dim'));
+  }
+  const atRisk = windows.filter((window) => window.plan.gapMs > 0)
+    .sort((a, b) => a.plan.runwayMs - b.plan.runwayMs);
+  for (const usage of atRisk) {
+    const plan = usage.plan;
+    line();
+    if (usage.limitReached) {
+      sides(paint(`${usage.label} limit reached`, 'red', 'bold'), `Resets in ${formatDuration(usage.remainingMs)}`);
+      continue;
     }
-  };
-  usageSummary(report.weeklyUsage);
-  usageSummary(report.fiveHourUsage);
+    sides(paint(`${usage.label} runway ~${formatDuration(plan.runwayMs)}`, 'bold', 'yellow'), `${usage.confidence} confidence`);
+    wrap(`Estimated downtime without a reset is ${formatDuration(plan.gapMs)}.`);
+    wrap(budgetText(usage));
+    if (plan.reductionPercent) {
+      wrap(`Reduce pace by about ${plan.reductionPercent}% to stay within budget.`, '', 'yellow');
+    }
+  }
+  const budgetWindow = report.weeklyUsage ?? report.fiveHourUsage;
+  if (budgetWindow && !atRisk.includes(budgetWindow) && budgetText(budgetWindow)) {
+    line();
+    wrap(budgetText(budgetWindow));
+  }
+  line();
+  const nextExpiry = report.nextSavedReset?.expiresAt
+    ? formatDuration(report.nextSavedReset.remainingMs)
+    : null;
+  const inventoryLabel = `BANKED RESETS   ${usable.length} AVAILABLE`;
+  sides(paint(inventoryLabel, 'bold'), nextExpiry ? `Next expires in ${nextExpiry}`
+    : usable.length ? 'Expiry unknown' : '');
+  if (nextExpiry) sides(paint('  Next expiry', 'dim'), paint(date(report.nextSavedReset.expiresAt), 'dim'));
+  if (report.subscription?.expiresAt || report.subscription?.renewsAt) {
+    const expiry = report.subscription.expiresAt;
+    const label = expiry ? (expiry <= report.checkedAt ? 'expired' : 'expires') : 'renews';
+    wrap(`Subscription ${label} ${date(expiry ?? report.subscription.renewsAt)}`);
+  }
 
   const recommendation = report.recommendation;
   const decision = compactDecision(report);
@@ -1207,7 +1194,8 @@ function renderDetailedTable(report, options = {}) {
   line();
   line(paint(glyph.h.repeat(inner), 'dim'));
   sides(paint(`> ${decision.title}`, 'bold', decision.style), paint(lowConfidence ? 'LOW CONFIDENCE' : 'NEXT ACTION', 'dim'));
-  wrap(future && ['USE_NEAR_LIMIT', 'USE_BEFORE_EXPIRY'].includes(recommendation.action)
+  wrap(future && !windows.some((usage) => usage.limitReached)
+    && ['USE_NEAR_LIMIT', 'USE_BEFORE_EXPIRY'].includes(recommendation.action)
     ? lowConfidence
       ? 'This forecast is low confidence. Recheck usage before deciding.'
       : recommendation.action === 'USE_NEAR_LIMIT'
@@ -1217,11 +1205,14 @@ function renderDetailedTable(report, options = {}) {
   if (recommendation.recommendedAt) {
     sides(paint(future ? 'RECHECK NEAR' : 'READY NOW', 'bold'), paint(date(recommendation.recommendedAt), 'bold', decision.style));
   }
-  if (report.nextSavedReset && (!nextExpiry || report.nextSavedReset.remainingMs <= DAY)) {
-    wrap(nextExpiry ? `Banked reset expires in ${nextExpiry}.` : 'Banked reset expiry is unknown; check it in Codex.', '', 'yellow');
+  if (report.nextSavedReset && !nextExpiry) {
+    wrap('Banked reset expiry is unknown. Check it in Codex.', '', 'yellow');
   }
-  if (report.subscription?.expiresAt && report.subscription.remainingMs > 0 && report.subscription.remainingMs <= DAY) {
-    wrap(`Subscription expires in ${formatDuration(report.subscription.remainingMs)}.`, '', 'yellow');
+  if (!options.details && !options.showIds) {
+    line();
+    sides(paint('Forecasts depend on usage pace.', 'dim'), paint('More with --details', 'dim'));
+    output.push(paint(`${glyph.bl}${glyph.h.repeat(width - 2)}${glyph.br}`, 'dim'));
+    return `${output.join('\n')}\n`;
   }
   line();
   line(paint(`DETAILS ${glyph.h.repeat(inner - 8)}`, 'dim'));
@@ -1247,7 +1238,8 @@ function renderDetailedTable(report, options = {}) {
     sides(`${usage.label} resets in ${formatDuration(usage.remainingMs)}`, date(usage.resetsAt));
     if (usage.averagePercentPerDay !== null) {
       const pace = paceUnit === 'hour' ? usage.averagePercentPerHour : usage.averagePercentPerDay;
-      const basis = usage.paceSource === 'recorded_history' ? 'recorded delta' : 'day/night weighted';
+      const basis = usage.usageProfile.learned ? 'personalized'
+        : usage.paceSource === 'recorded_history' ? 'recorded delta' : 'day/night weighted';
       wrap(`${numberLabel(pace, 2)} points/${paceUnit} ${glyph.bullet} ${basis} ${glyph.bullet} ${usage.confidence} confidence`, '  ');
     } else {
       wrap('Collecting early-window data; forecast not yet available.', '  ');
@@ -1289,7 +1281,7 @@ function renderDetailedTable(report, options = {}) {
   };
   add(recommendation.recommendedAt, future ? 'RECHECK RESET VALUE' : 'USE BANKED RESET NOW', 'yellow', future);
   for (const usage of [report.fiveHourUsage, report.weeklyUsage].filter(Boolean)) {
-    if (exhaustsBeforePlanningBoundary(usage, report.subscription)) {
+    if (!usage.limitReached && exhaustsBeforePlanningBoundary(usage, report.subscription)) {
       add(usage.estimatedExhaustionAt, `${usage.label.toUpperCase()} CAPACITY RUNS OUT`, 'yellow', true);
     }
     add(usage.resetsAt, `${usage.label.toUpperCase()} LIMIT RESETS`, 'green');
@@ -1315,6 +1307,6 @@ function renderDetailedTable(report, options = {}) {
 export function renderTable(report, options = {}) {
   const requestedWidth = Number(options.width);
   const width = Math.min(120, Math.max(40, Number.isFinite(requestedWidth) ? requestedWidth : 96));
-  if (!options.brief && width >= 68) return renderDetailedTable(report, options);
+  if (options.showIds || (!options.brief && width >= 68)) return renderDetailedTable(report, options);
   return renderCompactTable(report, options);
 }

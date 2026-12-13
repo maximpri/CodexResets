@@ -1,6 +1,6 @@
 {
   "name": "codexresets",
-  "version": "1.0.0+codex.20260825173802",
+  "version": "1.1.0+codex.20261213000452",
   "description": "Codex usage, weekly reset, and confirmation-gated banked reset actions.",
   "author": {
     "name": "Codex Reset Credits Contributors",
@@ -18,13 +18,14 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "CodexResets",
-    "shortDescription": "Check usage and safely use due resets.",
-    "longDescription": "Read current Codex usage, identify the exact weekly reset date, and ask for explicit permission before consuming a due banked reset.",
+    "shortDescription": "Plan Codex usage and check reset times.",
+    "longDescription": "Check remaining Codex capacity, daily budgets and reset times, get usage alerts, and review a due banked reset before approving it.",
     "developerName": "Codex Reset Credits Contributors",
     "category": "Productivity",
     "capabilities": [
       "Safe-by-default usage checks",
       "Weekly reset timing",
+      "Usage budgets, history and alerts",
       "Confirmation-gated reset redemption"
     ],
     "websiteURL": "https://github.com/maximpri/CodexResets",

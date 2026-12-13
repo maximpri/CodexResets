@@ -26,3 +26,9 @@ jobs:
       - run: shellcheck install.sh codexresets.sh check-reset-credits.sh
       - run: npm run security:secrets
       - run: npm test
+
+  menu-bar:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swiftc -typecheck src/MenuBar.swift

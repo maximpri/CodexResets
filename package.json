@@ -1,6 +1,6 @@
 {
   "name": "codexresets",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "CodexResets is a privacy-conscious planner for Codex usage limits and saved resets.",
   "type": "module",
   "bin": {
@@ -8,7 +8,7 @@
     "codex-reset-credits": "src/cli.mjs"
   },
   "scripts": {
-    "check": "node --check src/cli.mjs && node --check src/auth.mjs && node --check src/app-server.mjs && node --check src/errors.mjs && node --check src/history.mjs && node --check src/redemption.mjs && node --check src/report.mjs && node --check scripts/scan-secrets.mjs && bash -n install.sh codexresets.sh check-reset-credits.sh",
+    "check": "node --check src/alerts.mjs && node --check src/history-view.mjs && node --check src/menu-bar.mjs && node --check src/pace.mjs && node --check src/cli.mjs && node --check src/auth.mjs && node --check src/app-server.mjs && node --check src/errors.mjs && node --check src/history.mjs && node --check src/redemption.mjs && node --check src/report.mjs && node --check scripts/scan-secrets.mjs && bash -n install.sh codexresets.sh check-reset-credits.sh",
     "security:secrets": "node scripts/scan-secrets.mjs && node scripts/scan-secrets.mjs --history",
     "test": "node --test"
   },

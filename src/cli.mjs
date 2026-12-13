@@ -6,7 +6,10 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fetchAccountData, SafeError } from './auth.mjs';
+import { fetchAccountData, fetchAccountDataViaAppServer, SafeError } from './auth.mjs';
+import { callCodexAppServer } from './app-server.mjs';
+import { createAlerts, parseThresholds } from './alerts.mjs';
+import { renderHistory } from './history-view.mjs';
 import {
   deleteHistory,
   defaultHistoryPath,
@@ -16,7 +19,6 @@ import {
   loadHistory,
   migrateHistoryFile,
   recordHistory,
-  summarizeHistory,
 } from './history.mjs';
 import { offerRedemption } from './redemption.mjs';
 import {
@@ -24,6 +26,7 @@ import {
   normalizeReport,
   renderJson,
   renderTable,
+  renderStatus,
   validateTimeZone,
 } from './report.mjs';
 
@@ -35,6 +38,11 @@ const knownOptions = [
   '--color',
   '--width',
   '--brief',
+  '--status',
+  '--profile',
+  '--menu-bar',
+  '--thresholds',
+  '--bell-only',
   '--details',
   '--show-ids',
   '--ascii',
@@ -59,10 +67,16 @@ Usage:
 
 Common:
   --timezone <IANA name>   Display time zone (default: system time zone)
+  --status                 Print a read-only single line for a status bar
+  --menu-bar               Run the native macOS companion (15m refresh)
+  --profile <name>         Use an isolated Codex home (redemption disabled)
+  --details                Include timeline, pace and full reset inventory
   --brief                  Show a shorter summary (automatic below 68 columns)
   --record                 Save a sanitized snapshot to improve later forecasts
   --watch <duration>       Recheck every 1m to 24h; print material changes
-  --notify                 Ring the terminal bell when watched output changes
+  --thresholds <list>      Alert at remaining percentages (default: 25,10,5)
+  --notify                 Send desktop alerts and ring the terminal bell
+  --bell-only              Use only the terminal bell for watch alerts
   --no-redeem-prompt       Never offer to consume a due banked reset
 
 Output and automation:
@@ -76,7 +90,7 @@ Output and automation:
   --now <ISO timestamp>    Override report time (useful for snapshots)
 
 History and advanced:
-  --history                Show the sanitized local history summary and exit
+  --history                Show usage charts, pace and forecast accuracy
   --forget-history         Delete locally recorded usage history and exit
   --history-file <path>    Alternative sanitized history file
   --auth-file <path>       Codex auth.json location (redemption disabled)
@@ -86,7 +100,8 @@ History and advanced:
 Examples:
   codexresets
   codexresets --brief
-  codexresets --watch 15m --record
+  codexresets --watch 15m --record --notify --thresholds 25,10,5
+  codexresets --profile work --status
   codexresets --format json
 
 Environment:
@@ -176,6 +191,11 @@ export function parseArguments(arguments_) {
     forgetHistory: false,
     watchMs: null,
     notify: false,
+    desktopNotify: false,
+    thresholds: undefined,
+    profile: null,
+    menuBar: false,
+    status: false,
     redeemPrompt: true,
     now: new Date(),
     fixedNow: false,
@@ -206,6 +226,27 @@ export function parseArguments(arguments_) {
       case '--width':
         options.width = Number.parseInt(requireValue(arguments_, index, argument), 10);
         index += 1;
+        break;
+      case '--profile':
+        options.profile = requireValue(arguments_, index, argument);
+        if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(options.profile)) {
+          throw new SafeError('Use 1–32 lowercase letters, digits, - or _ for --profile. Start with a letter or digit.');
+        }
+        index += 1;
+        break;
+      case '--menu-bar':
+        options.menuBar = true;
+        break;
+      case '--status':
+        options.status = true;
+        break;
+      case '--thresholds':
+        options.thresholds = parseThresholds(requireValue(arguments_, index, argument));
+        index += 1;
+        break;
+      case '--bell-only':
+        options.notify = true;
+        options.desktopNotify = false;
         break;
       case '--details':
         options.brief = false;
@@ -245,6 +286,7 @@ export function parseArguments(arguments_) {
         break;
       case '--notify':
         options.notify = true;
+        options.desktopNotify = true;
         break;
       case '--no-redeem-prompt':
         options.redeemPrompt = false;
@@ -280,7 +322,15 @@ export function parseArguments(arguments_) {
     throw new SafeError('--width must be between 40 and 120.');
   }
   if (!Number.isFinite(options.now.getTime())) throw new SafeError('--now must be a valid timestamp.');
-  if (!options.historyFileExplicit && resolve(options.authFile) !== resolve(defaultAuthFile)) {
+  if (options.profile) {
+    if (options.authFileExplicit || options.historyFileExplicit) {
+      throw new SafeError('A profile owns its authentication and history. Remove auth and history file overrides, including environment variables.');
+    }
+    options.profileHome = resolve(codexHome, 'codexresets-profiles', options.profile);
+    options.authFile = join(options.profileHome, 'auth.json');
+    options.historyFile = defaultHistoryPath({ CODEX_HOME: options.profileHome });
+    options.legacyHistoryFile = null;
+  } else if (!options.historyFileExplicit && resolve(options.authFile) !== resolve(defaultAuthFile)) {
     const scope = createHash('sha256').update(resolve(options.authFile)).digest('hex').slice(0, 12);
     options.historyFile = join(codexHome, `codexresets-history-${scope}.json`);
     options.legacyHistoryFile = join(codexHome, `reset-credits-history-${scope}.json`);
@@ -292,11 +342,20 @@ export function parseArguments(arguments_) {
     throw new SafeError('--history and --forget-history cannot be used together.');
   }
   if ((options.showHistory || options.forgetHistory)
-    && (options.input || options.record || options.watchMs !== null || options.notify)) {
+    && (options.input || options.record || options.watchMs !== null || options.notify
+      || options.menuBar || options.status || options.thresholds)) {
     throw new SafeError('History maintenance options cannot be combined with report options.');
   }
-  if (options.notify && options.watchMs === null) {
-    throw new SafeError('--notify requires --watch.');
+  if (options.status || options.menuBar || options.profile) options.redeemPrompt = false;
+  if ((options.status || options.menuBar) && (options.format !== 'table' || options.showIds
+    || options.brief || options.details || (options.status && options.menuBar))) {
+    throw new SafeError('--status and --menu-bar are standalone display modes. Remove other output options.');
+  }
+  if (options.menuBar && (options.input === '-' || (options.fixedNow && !options.input))) {
+    throw new SafeError('For offline --menu-bar previews use --input with a file and optionally --now.');
+  }
+  if ((options.notify || options.thresholds) && options.watchMs === null && !options.menuBar) {
+    throw new SafeError('Alerts and thresholds require --watch or --menu-bar.');
   }
   if (options.record && options.input) {
     throw new SafeError('--record cannot be used with offline --input data.');
@@ -319,44 +378,6 @@ export function parseArguments(arguments_) {
     throw new SafeError(error.message);
   }
   return options;
-}
-
-function historySummaryText(summary) {
-  const oldest = summary.first_checked_at ?? 'none';
-  const latest = summary.last_checked_at ?? 'none';
-  return [
-    'Sanitized usage history',
-    `Snapshots: ${summary.snapshot_count}`,
-    `Five-hour samples: ${summary.five_hour?.sample_count ?? 0}`,
-    `Weekly samples: ${summary.weekly?.sample_count ?? 0}`,
-    `Oldest: ${oldest}`,
-    `Latest: ${latest}`,
-    '',
-  ].join('\n');
-}
-
-function recommendationFingerprint(report) {
-  const timeBucket = (date) => {
-    if (!date) return null;
-    const remaining = date - report.checkedAt;
-    if (remaining <= 0) return 'now';
-    if (remaining <= 60 * 60_000) return 'within_1h';
-    if (remaining <= 6 * 60 * 60_000) return 'within_6h';
-    if (remaining <= 24 * 60 * 60_000) return 'within_24h';
-    return 'later';
-  };
-  return JSON.stringify({
-    action: report.recommendation.action,
-    constrainingWindow: report.recommendation.constrainingWindow,
-    recommendedIn: timeBucket(report.recommendation.recommendedAt),
-    deadlineAt: report.recommendation.deadlineAt?.toISOString() ?? null,
-    deadlineType: report.recommendation.deadlineType,
-    subscriptionExpiresAt: report.subscription?.expiresAt?.toISOString() ?? null,
-    subscriptionRenewsAt: report.subscription?.renewsAt?.toISOString() ?? null,
-    subscriptionWillRenew: report.subscription?.willRenew ?? null,
-    nextExpiry: report.nextSavedReset?.expiresAt?.toISOString() ?? null,
-    nextUrgency: report.nextSavedReset?.urgency ?? null,
-  });
 }
 
 function terminalSafeDiagnostic(value, { preserveWhitespace = false } = {}) {
@@ -457,11 +478,14 @@ async function buildReport(options) {
   const history = options.input
     ? emptyHistory()
     : await readUsageHistory(options.historyFile, { fallback: !options.record });
-  const data = options.input
-    ? await readInput(options.input)
-    : options.authFileExplicit
-      ? await fetchAccountData(options.authFile, globalThis.fetch)
-      : await fetchAccountData(options.authFile);
+  let data;
+  if (options.input) data = await readInput(options.input);
+  else if (options.profileHome) {
+    data = await fetchAccountDataViaAppServer((method, params) =>
+      callCodexAppServer(method, params, { codexHome: options.profileHome }));
+  } else {
+    data = await fetchAccountData(options.authFile, options.authFileExplicit ? globalThis.fetch : undefined);
+  }
   if (!Array.isArray(data?.credits)) {
     throw new SafeError('The response does not contain a credits list. The service format may have changed.');
   }
@@ -476,6 +500,7 @@ async function buildReport(options) {
 }
 
 function renderReport(report, options) {
+  if (options.status) return renderStatus(report, options);
   return options.format === 'json'
     ? renderJson(report, options)
     : renderTable(report, { ...options, color: colorEnabled(options.colorMode) });
@@ -500,7 +525,7 @@ export async function watchReports(options, dependencies = {}) {
   const stderr = dependencies.stderr ?? process.stderr;
   const maximumIterations = dependencies.maximumIterations ?? Number.POSITIVE_INFINITY;
   const dismissedRedemptionKeys = new Set();
-  let lastFingerprint = null;
+  const onReport = createAlerts(options, dependencies);
   let completedIterations = 0;
   let consecutiveFailures = 0;
   let attempts = 0;
@@ -516,12 +541,9 @@ export async function watchReports(options, dependencies = {}) {
     attempts += 1;
     try {
       let report = await build(options);
-      const fingerprint = recommendationFingerprint(report);
-      if (fingerprint !== lastFingerprint) {
-        if (completedIterations && options.notify && stdout.isTTY) stderr.write('\u0007');
-        if (completedIterations) stdout.write('\n');
+      if (await onReport(report)) {
+        if (completedIterations && !options.status) stdout.write('\n');
         stdout.write(render(report, options));
-        lastFingerprint = fingerprint;
       }
       const redemption = await offer(report, options, {
         input: stdin,
@@ -533,7 +555,7 @@ export async function watchReports(options, dependencies = {}) {
         report = await build(options);
         stdout.write('\n');
         stdout.write(render(report, options));
-        lastFingerprint = recommendationFingerprint(report);
+        await onReport(report, { silent: true });
       }
       completedIterations += 1;
       consecutiveFailures = 0;
@@ -567,13 +589,18 @@ async function main() {
   if (options.showHistory) {
     await migrateUsageHistory(options);
     const history = await readUsageHistory(options.historyFile);
-    process.stdout.write(historySummaryText(summarizeHistory(history)));
+    process.stdout.write(renderHistory(history, options));
     return;
   }
   if (options.forgetHistory) {
     await migrateUsageHistory(options);
     const deleted = await removeUsageHistory(options.historyFile);
     process.stdout.write(deleted ? 'Sanitized usage history deleted.\n' : 'No usage history was stored.\n');
+    return;
+  }
+  if (options.menuBar) {
+    const { runMenuBar } = await import('./menu-bar.mjs');
+    await runMenuBar(options, { buildReport, onReport: createAlerts(options) });
     return;
   }
   if (options.watchMs === null) {

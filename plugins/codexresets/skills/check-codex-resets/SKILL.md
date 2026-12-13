@@ -1,6 +1,6 @@
 ---
 name: check-codex-resets
-description: Check live Codex plan usage, exact five-hour or weekly limit reset times, and banked reset expiry dates with the bundled CodexResets CLI. Use when the user asks when Codex usage resets, how much weekly capacity remains, whether usage will last until reset, what banked resets exist, why a date differs from Codex Analytics, or to monitor usage and—with fresh explicit permission—consume a due banked reset.
+description: Check Codex usage, sustainable daily budgets, five-hour and weekly reset times, saved usage history and banked reset expiry. Use for pacing, usage alerts, comparisons with Codex Analytics or consuming a due banked reset with fresh explicit permission.
 ---
 
 # Check Codex Resets
@@ -19,7 +19,7 @@ Run from this skill directory so the launcher path resolves reliably:
 ./scripts/codexresets.sh --format json
 ```
 
-Pass `--timezone <IANA name>` when the user specifies a timezone. Otherwise, allow the script to use the system timezone. JSON, redirected I/O, offline input, fixed-time reports, and `--no-redeem-prompt` cannot consume a reset.
+Pass `--timezone <IANA name>` when the user specifies a timezone. Otherwise, allow the script to use the system timezone. Use `--profile <name>` only when the user requests that profile. Never fall back to another account. Named profiles, status, menu, JSON, redirected I/O, offline input, fixed-time reports and `--no-redeem-prompt` cannot consume a reset.
 
 For a weekly reset question, read only `weekly_usage` and lead with:
 
@@ -35,6 +35,21 @@ Keep these concepts separate:
 - `five_hour_usage.resets_at`: the rolling five-hour usage-window reset
 - `next_saved_full_reset.expires_at`: when a banked reset coupon expires
 - purchased or auto-reload credits: a separate balance not fetched by this plugin
+
+## Plan and monitor usage
+
+For questions about finishing work, lead with the window with the shortest estimated runway.
+Read each window's `plan` for its sustainable points per unit, forecast demand and suggested
+pace reduction. A null runway means no early exhaustion estimate is available. At zero remaining,
+give the natural reset time. When `unidentified_limit` is true, direct the user to `/usage`.
+Compare projected downtime with the natural reset before discussing a banked reset. The CLI
+requires a projected gap of at least 15 minutes to offer redemption.
+
+For saved history, use `--history --format json`. Describe `backtest.mean_absolute_error_points`
+as average next-sample error in percentage points. For read-only alerts, use
+`--watch 15m --no-redeem-prompt` with optional `--thresholds 25,10,5`. Add `--notify` for requested
+desktop alerts, `--bell-only` for an audible terminal signal, or `--record` to save local history
+when requested.
 
 When comparing with Codex Analytics, compare its **Weekly usage limit / Resets** date only to `weekly_usage.resets_at`. Explain that 12:15 AM and 00:15 are the same local time.
 

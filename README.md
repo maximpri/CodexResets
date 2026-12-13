@@ -1,8 +1,33 @@
 # CodexResets
 
-See exactly when your Codex five-hour and weekly usage limits reset, then decide safely when a banked reset is worth using.
+Plan how much Codex capacity you can use each day, see when your five-hour and weekly limits reset, and decide whether a banked reset would save you time.
 
-![CodexResets report with capacity left, reset countdown, available banked resets, a highlighted next action, and muted details](docs/images/codexresets-terminal.png)
+```text
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ CODEXRESETS                                     Checked 2026-07-13 23:25 UTC │
+│                                                                              │
+│ Weekly  ━━━━━━━━━━━━━━━━────  80% left    6d 0h 34m                  AT RISK │
+│   20% used                                   Resets Mon 2026-07-20 00:00 UTC │
+│ 5-hour  ━━━━━━━━━━━━━━━━────  80% left    3h 34m                    ON TRACK │
+│   20% used                                   Resets Tue 2026-07-14 03:00 UTC │
+│                                                                              │
+│ Weekly runway ~3d 22h 7m                                   MEDIUM confidence │
+│ Estimated downtime without a reset is 2d 2h 27m.                             │
+│ Weekly budget 13.3 points/day, forecast 20.3 points/day                      │
+│ Reduce pace by about 35% to stay within budget.                              │
+│                                                                              │
+│ BANKED RESETS   3 AVAILABLE                        Next expires in 3d 21h 1m │
+│   Next expiry                                       Fri 2026-07-17 20:26 UTC │
+│                                                                              │
+│ ──────────────────────────────────────────────────────────────────────────── │
+│ > PLAN TO RECHECK                                                NEXT ACTION │
+│ Keep the reset for now. Redeem only if usage is still near its limit when    │
+│ you recheck.                                                                 │
+│ RECHECK NEAR                                        Fri 2026-07-17 16:49 UTC │
+│                                                                              │
+│ Forecasts depend on usage pace.                          More with --details │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
 
 Install and run the CLI:
 
@@ -25,7 +50,8 @@ When `codex` is on `PATH`, the same installer also registers and enables the Cod
 - A concise next step whose wording reflects the forecast confidence
 - The current subscription's renewal date or expiry date, when available
 - The next banked-reset expiry and number of banked resets available
-- A secondary Details section with chronological milestones, forecast methodology, and every banked reset
+- A compact status line, configurable desktop alerts, a macOS menu bar companion and separate account profiles
+- Optional local charts, personalized forecasts and measured prediction error
 
 Normal reports never consume a banked reset, purchase usage credits, or change auto-reload settings. A due reset can be consumed only from an interactive table session after the user types the full word `yes` at the irreversible-action prompt.
 
@@ -43,7 +69,7 @@ Plan      Pro expires Fri, Jul 17, 10:42 PM EDT (1d 6h 0m)
 Forecast  Weekly capacity may run out Fri, Jul 17, 10:57 AM EDT • HIGH
 Banked    expires Fri, Jul 17, 8:26 PM EDT • 1 available
 
-Full      rerun without --brief
+Full      rerun with --details
 ```
 
 The weekly limit resets on July 23. Subscription access and the banked reset end earlier, so they become the effective planning boundaries without changing the underlying weekly usage-window reset.
@@ -70,7 +96,7 @@ These values come from different account features and should not be compared wit
 | `NEXT BANKED RESET EXPIRES` | The deadline to redeem a banked reset | The banked reset shown by Codex `/usage` |
 | `Credits remaining` in Codex Analytics | Purchased or auto-reload usage credits | The Analytics credit balance; CodexResets does not fetch it |
 
-When checking a weekly reset discrepancy, compare only the Analytics weekly-reset date with `weekly_usage.resets_at` in JSON or `WEEKLY LIMIT RESETS` in the table.
+When checking a weekly reset discrepancy, compare only the Analytics weekly-reset date with `weekly_usage.resets_at` in JSON or `WEEKLY LIMIT RESETS` in `--details`.
 
 ## Requirements
 
@@ -135,30 +161,59 @@ The `check-codex-resets` skill routes to the supported Codex app-server `account
 
 ## Use
 
-Run the full terminal report:
-
 ```bash
 codexresets
+codexresets --details
+codexresets --brief
+codexresets --status
 ```
 
-Read the report from the top:
+The dashboard shows both natural reset times, with filled bars for **remaining** capacity. `AT RISK` means the forecast runs out before the natural reset or an earlier confirmed subscription expiry. `LIMIT REACHED` means the window is exhausted. If the service reports a block without identifying an exhausted window, check `/usage`.
 
-| Area | What to look for |
-| --- | --- |
-| Top stats | Capacity left, time until the natural limit reset, and banked resets available. The capacity and countdown use the weekly window, or the five-hour window when weekly data is unavailable. |
-| Capacity bars | Filled segments show **remaining** capacity. `AT RISK` means the forecast reaches the limit before the effective planning boundary. The warning states the estimated time left. |
-| Next action | The highlighted recommendation and, when relevant, the time to recheck. Near-term banked-reset or subscription expiries also appear here. |
-| Details | Muted exact timestamps, pace and confidence, expected reset value, full inventory, and chronological milestones. |
+Read the runway and budget together. With 30% of your weekly capacity left and three days to go, your sustainable average is 10 percentage points per day. If your forecast is 17.5 points per day, slowing by about 43% would stretch that capacity to the reset. The same calculation works per hour for the five-hour limit. When less than a day or hour remains, the dashboard shows the budget for the remaining time.
 
-Colors reinforce the text labels; `--color never` keeps the same order and layout. Forecast dates are labeled as estimates. Expired service entries remain visible but are excluded from the available count and cannot be marked as the next reset. An available entry with missing or invalid expiry remains labeled `Expiry unknown`; check it in Codex before planning redemption.
+`--details` adds the inventory, pace estimates, and chronological milestones. Expired entries only appear in details and JSON and never count as available. Verify an unknown expiry in Codex. `--brief` puts the next step first and is automatic below 68 columns. Times use your local zone unless you supply `--timezone`.
 
-Use `--brief` when you only want the next step, usage-window status, subscription timing, projected depletion, and next banked-reset expiry:
+### Status line and alerts
+
+Use `codexresets --status` for one plain line in a terminal, editor or tmux. The exclamation mark flags a projected shortfall. The last field names the next natural reset, or the last exhausted window to reopen if you have reached a limit. Each invocation checks live limits, so use a timed refresh instead of running it on every keystroke.
+
+```text
+5h 80% · Weekly 80% ! · 3 resets · 5-hour resets in 3h 34m
+```
 
 ```bash
-codexresets --brief
+codexresets --watch 15m --record --notify --thresholds 25,10,5
+codexresets --watch 5m --status --bell-only
 ```
 
-The brief layout is also selected automatically on terminals narrower than 68 columns. Times are shown in the selected local time zone; use `--timezone` when planning in another location.
+The first check sets a baseline. Watch mode prints changes to risk, remaining-capacity bands, reset dates, recommendations, subscription timing and banked inventory. The default thresholds are 25%, 10% and 5% **left** for each window. Choose whole numbers from 1 to 99. Exhaustion always triggers a change. Crossing several bands in one check produces one update. Expiry warnings tighten at 24 hours, 6 hours, 1 hour and 15 minutes. Choose an interval short enough to catch the warning you need.
+
+`--notify` sends a desktop notification and rings the terminal bell in a TTY. macOS uses AppleScript. Linux needs `notify-send` and a desktop notification service. Check notification permissions if alerts are missing. Desktop delivery failures leave the watcher running. Use `--bell-only` for a private terminal alert or omit both flags for text alone. Add `--no-redeem-prompt` for unattended monitoring.
+
+### macOS menu bar
+
+```bash
+codexresets --menu-bar
+codexresets --menu-bar --watch 5m --notify --record
+```
+
+The companion needs a macOS desktop and Xcode Command Line Tools. It runs in the foreground and refreshes every 15 minutes by default. Click the percentages to see both windows, budgets, reset times, banked inventory and the next step. Use **Refresh Now**, **Quit CodexResets** or Ctrl+C. The menu cannot consume a reset.
+
+### Separate account profiles
+
+Choose a short local name such as `work`. Sign in through Codex once for each profile. The example creates a separate Codex home and limits the environment override to the login command.
+
+```bash
+profile_home="${CODEX_HOME:-$HOME/.codex}/codexresets-profiles/work"
+mkdir -p -m 700 "$profile_home"
+CODEX_HOME="$profile_home" codex login
+codexresets --profile work --record
+codexresets --profile work --history
+codexresets --profile work --menu-bar
+```
+
+Use 1–32 lowercase letters, digits, underscores or hyphens, starting with a letter or digit. Each profile gets a separate app-server home and history. Omit `--profile` for the usual Codex session. A named profile disables redemption and rejects auth or history overrides, including `CODEX_AUTH_FILE` and `CODEX_HISTORY_FILE`. The profile label appears in local displays, so avoid sensitive names.
 
 ### Interpret a reset recommendation
 
@@ -168,7 +223,7 @@ A future `PLAN TO RECHECK` message forecasts when usage may reach the 95% target
 - `MEDIUM` and `HIGH` confidence reflect more observation, but the recommendation is still an estimate and should be checked against current usage when it becomes due.
 - `--record` gives later reports useful historical samples, while `--watch 15m --record` can keep checking as the projection changes.
 
-Also compare the recommendation with `WEEKLY LIMIT RESETS`. If the projected 95% point occurs shortly before the natural weekly reset, using a banked reset is useful only when uninterrupted capacity during that gap matters to you. When the banked reset remains valid after the natural reset, you can instead keep it, let the weekly window reset naturally, and reassess before the banked reset expires. The CLI cannot decide that personal tradeoff from percentages alone.
+A reset offer requires at least 15 minutes of projected downtime in an active window. The planner measures the gap from estimated exhaustion to the natural reset or an earlier confirmed access cutoff. At 95% used with a natural reset five minutes away, keep the banked reset unless another window warrants it. When a banked reset or subscription is about to expire, the planner can suggest rechecking 15 minutes before that deadline. It checks the expected interruption again when the offer becomes due.
 
 Default app-server reports may include the plan name without subscription dates; the CLI then makes no subscription cutoff assumption. With `--auth-file`, the legacy client first reads the signed `chatgpt_subscription_active_until` claim as the last confirmed end of subscription access. When richer metadata is available, a canceled subscription uses `active_until` as its expiry only with `will_renew: false`, while a renewing boundary is displayed as `SUBSCRIPTION RENEWS` and does not shorten the forecast. A banked-reset recommendation is moved before whichever confirmed cutoff comes first: subscription access ending or the reset's own expiry. If no subscription timing is available, the report continues without a subscription cutoff.
 
@@ -194,7 +249,7 @@ Type "yes" to consume one banked reset now:
 
 Only the full word `yes` approves the action. Any other answer leaves the reset untouched. After approval, CodexResets calls the documented Codex app-server `account/rateLimitResetCredit/consume` operation with a new idempotency key and refreshes the account report. See the [Codex app-server reset documentation](https://learn.chatgpt.com/docs/app-server#8-earned-rate-limit-resets-chatgpt).
 
-Redemption is never offered when output is JSON, stdin/stdout is not a terminal, `--input`, `--now`, or a custom `--auth-file` is active, or `--no-redeem-prompt` is set. Custom auth files are excluded because Codex app-server must not accidentally act on a different signed-in account. A declined reset is not offered again during the same watch process.
+Redemption is disabled for `--menu-bar`, `--status` and named profiles. It is also disabled when output is JSON, stdin/stdout is not a terminal, `--input`, `--now`, or a custom `--auth-file` is active, or `--no-redeem-prompt` is set. Custom auth files are excluded because Codex app-server must not accidentally act on a different signed-in account. A declined reset is not offered again during the same watch process.
 
 To keep watching until the recommendation becomes due, leave an interactive watcher running:
 
@@ -220,13 +275,19 @@ Useful options:
 | Option | Purpose |
 | --- | --- |
 | `--timezone <name>` | Display dates in an IANA time zone such as `UTC`. |
-| `--brief` | Show a shorter summary instead of the full information-rich report. |
+| `--brief` | Lead with the next step. |
+| `--details` | Add exact milestones, full reset inventory and pace details. |
+| `--status` | Print one line for a status bar. |
+| `--profile <name>` | Use a separate signed-in Codex home. |
+| `--menu-bar` | Show the macOS companion. |
 | `--format <type>` | Choose `table` or `json` output. |
 | `--record` | Save a sanitized usage snapshot for better forecasts. |
-| `--history` | Show a summary of saved usage history. |
+| `--history` | Chart saved usage, pace and forecast accuracy. |
 | `--forget-history` | Delete saved usage history after validating it. |
 | `--watch <duration>` | Refresh every `1m` to `24h` and print meaningful changes. |
-| `--notify` | Ring the terminal bell when a watched recommendation changes. |
+| `--notify` | Send desktop alerts and ring the terminal bell. |
+| `--bell-only` | Ring only the terminal bell. |
+| `--thresholds <list>` | Set remaining-capacity alerts for both windows. |
 | `--no-redeem-prompt` | Disable interactive offers to consume a due banked reset. |
 | `--auth-file <path>` | Use the legacy direct-HTTPS client with this credential file; disables redemption. |
 | `--color <mode>` | Choose `auto`, `always`, or `never`. |
@@ -247,6 +308,18 @@ codexresets --record
 codexresets --history
 codexresets --forget-history
 ```
+
+### How forecasts work
+
+`--history` draws one point per saved check, oldest to newest. A vertical divider marks a changed reset time or a drop in usage. The chart spacing follows samples, so check the dates for elapsed time. `--history --format json` returns summary statistics without the raw history.
+
+Forecast methodology **4** keeps the history schema unchanged. All calculations run locally.
+
+- **Starting estimate.** After 15 minutes, the planner uses the elapsed window average when possible. The default weight is 1.25 from 08:00 to 22:00 local time and 0.65 otherwise.
+- **Recorded pace.** Samples from the current window take precedence. A drop in usage or a changed reset time starts a new segment. Short periods with no consumption preserve the fallback estimate. With at least four samples and a shorter recent interval, the most recent two hours contribute 25% of the estimate. That recent rate is capped at three times the segment average.
+- **Personal schedule.** Adjacent observations 15 minutes to two hours apart inform hour-of-day and weekday patterns. After at least 12 comparable intervals across three local dates with some usage, the schedule adjusts the default weights by a factor between 0.5 and 2. Unobserved patterns retain the baseline. The history view compares recent consumption with the time-weighted average and, after ten intervals, the 90th percentile for busy sessions.
+- **Accuracy.** The history view replays up to 24 recent comparable intervals using only data available at each prediction. Mean absolute error measures how many percentage points the next observation differed from the estimate on average. This checks short-term usage forecasts. It cannot guarantee a depletion time.
+- **JSON.** Each window has a `plan` with `unit`, `sustainable_points_per_unit`, `forecast_points_per_unit`, `reduce_pace_percent`, `estimated_runway_seconds` and `estimated_downtime_seconds`. Runway is zero at exhaustion and null when no early depletion is projected. The budget and forecast use the same remaining period. `usage_profile` reports the learning status, sample coverage and hourly rates. `--history --format json` adds `backtest` for each observed window.
 
 ## Privacy and limitations
 

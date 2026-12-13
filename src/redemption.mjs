@@ -75,6 +75,7 @@ async function askForApproval(input, output) {
 
 function canPrompt(options, report, input, terminal) {
   return options.redeemPrompt !== false
+    && !options.status && !options.menuBar && !options.profile
     && !options.input
     && !options.fixedNow
     && !options.authFileExplicit

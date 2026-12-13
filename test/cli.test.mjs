@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -20,7 +20,7 @@ test('uses CodexResets as the public CLI name', () => {
 
 test('renders an offline fixture without credentials', () => {
   const output = execFileSync(process.execPath, [
-    cli.pathname,
+    cli.pathname, '--details',
     '--input', fixture.pathname,
     '--now', '2026-07-13T23:25:36Z',
     '--timezone', 'UTC',
@@ -55,7 +55,7 @@ test('renders a shorter summary only when brief is requested', () => {
   assert.match(output, /Forecast/);
   assert.match(output, /Weekly capacity may run out/);
   assert.match(output, /3 available/);
-  assert.match(output, /rerun without --brief/);
+  assert.match(output, /rerun with --details/);
   assert.doesNotMatch(output, /KEY MILESTONES/);
 });
 
@@ -67,7 +67,8 @@ test('runs through an npm-style executable symlink', {
   symlinkSync(cli.pathname, executable);
 
   const output = execFileSync(executable, ['--version'], { encoding: 'utf8' });
-  assert.equal(output, '1.0.0\n');
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(output, `${manifest.version}\n`);
 });
 
 test('uses a borderless responsive layout in a narrow terminal', () => {
@@ -151,7 +152,7 @@ test('offline fixtures ignore ambient recorded history', () => {
     }],
   }));
   const output = execFileSync(process.execPath, [
-    cli.pathname,
+    cli.pathname, '--details',
     '--input', fixture.pathname,
     '--now', '2026-07-13T23:25:36Z',
     '--timezone', 'UTC',

@@ -457,7 +457,7 @@ test('brief output is confidence-aware and omits diagnostic sections', () => {
   assert.match(output, /this forecast is low/);
   assert.match(output, /confidence/);
   assert.match(output, /Banked/);
-  assert.match(output, /rerun without --brief/);
+  assert.match(output, /rerun with --details/);
   assert.doesNotMatch(output, /USE A BANKED RESET IN 183d/);
   assert.doesNotMatch(output, /KEY MILESTONES/);
 });
@@ -467,7 +467,7 @@ test('the full report keeps context while softening low-confidence advice', () =
     now: new Date('2026-01-15T12:00:00Z'),
     timeZone: 'UTC',
   });
-  const output = renderTable(report, { color: false, width: 80 });
+  const output = renderTable(report, { details: true, color: false, width: 80 });
   assert.match(output, /DECISION/);
   assert.match(output, /LOW CONFIDENCE/);
   assert.match(output, /NO ACTION NOW/);
@@ -492,7 +492,7 @@ test('compact output stays within forty columns without borders', () => {
 test('JSON output is normalized and private by default', () => {
   const report = normalizeReport(fixture, { now, timeZone: 'UTC' });
   const privateOutput = JSON.parse(renderJson(report));
-  assert.equal(privateOutput.methodology_version, 3);
+  assert.equal(privateOutput.methodology_version, 4);
   assert.equal(privateOutput.five_hour_usage.used_percent, 20);
   assert.equal(privateOutput.five_hour_usage.window_minutes, 300);
   assert.equal(privateOutput.five_hour_usage.pace_source, 'window_average');
@@ -543,7 +543,7 @@ test('expired service entries are excluded consistently from availability and NE
   assert.equal(report.nextSavedReset.id, 'future');
   assert.equal(JSON.parse(renderJson(report)).available_count, 1);
   assert.equal(report.credits[0].urgency, 'EXPIRED');
-  const output = renderTable(report, { width: 80 });
+  const output = renderTable(report, { details: true, width: 80 });
   assert.match(output, /1 AVAILABLE/);
   assert.match(output, /2 expired entries excluded/);
   assert.match(output, /Banked reset 01.*NEXT TO EXPIRE/);
